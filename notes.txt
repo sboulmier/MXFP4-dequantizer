@@ -1,0 +1,60 @@
+// NOTES:
+
+// ldexp symbol:
+// On windows, because of an error in LLVM assumptions, the ldexp symbol is only found in debug mode,
+// not on release mode, resulting in a linker error (source: https://github.com/ziglang/zig/issues/23358)
+// I had to replace @exp2 with std.math.scalbn
+
+// Memory copies:
+// In C/C++, arrays (or vectors) can be defined from pointers only.
+// This means that we can use a slice of that array as the source or destination of computations.
+// In ZIG that is not the case, as additionnal information like length, is also stored.
+// With my very limited knowledge of the language, I haven't been able to easily remove some
+// unnecessary data duplication. It might be possible to achieve, the compiler might already do it,
+// and it is likely that these duplications are anyway a lot faster than the dequantization computations.
+
+// SIMD not implemented:
+// I have implemented a SIMD version using @Vector only for the MXFP4 dequantization.
+// Other functions such as quantization and BF16 -> FP32 conversion could also have a SIMD version.
+
+// SIMD casting:
+// During the dequantization process, casting the integers into floats might be an expensive step.
+// I haven't been able to find whether @floatFromInt is SIMD parallelizable, but the ZIG doc says that
+// builtins @functions and @Vector use SIMD instructions whenever possible.
+// Another approach to perform dequantization would be to manipulate bits only to move from E2M1 to E8M23.
+// The advantages of that approach is that applying scaling can be simplified as it can be seen as an
+// integer addition on the 8 bits representing the exponent, and that computations are likely simpler,
+// since we could remove any division or multiplication on either integers or float numbers.
+// The difficulty is handling subnormal numbers in the IEEE754 norm of FP32, which adds logic to the
+// computations, making it unclear if it would end up faster or slower that the approach I used.
+// I stuck with the arithmetic version instead of the bitwise one mostly because it was faster to implement.
+
+// Benchmarking:
+// I have benchmarked the code on the 3 safetensors files of gpt-oss-20b found there:
+// https://huggingface.co/openai/gpt-oss-20b/tree/main
+// The read time, averaged on the 3 instances and on release fast, are summarized here:
+// tensor type   BF16    MXFP4
+// base read :  700ms   1000ms
+// loop read :  700ms   6500ms
+// simd read :  700ms   3700ms
+// For some reason, after a recompilation or during the first read, the execution time can be
+// significantly slower than subsequent runs.
+// I have discarded these and run the code several time to get a result independant of probable
+// OS triggers of boost mode of the CPUs.
+// By taking read time into accound, SIMD provides a x2 speedup compared to the basic loop version.
+// This is disappointing when compared to the specs of my CPU:
+// Suggested SIMD buffer for  u8 computations: 32
+// Suggested SIMD buffer for u32 computations: 8
+// Suggested SIMD buffer for f32 computations: 8
+// However, the loop version has very simple code and the speedup is much larger in debug mode,
+// indicating that the compiler might do some magic for the loop version.
+// The clear speedup is sufficient for a POC, since manually optimizing the loop to reach that
+// same speedup would not be easy.
+
+// Parallelization improvement:
+// Each block of a MXFP4 tensor could be dequantized independently of the others,
+// making the loop on blocks very easy to parallelize on multiple cores.
+// From my experience on my machine (8 cores), we could get linear improvement
+// in the number of cores up to 4 cores, then slightly diminishing returns up to 8.
+// Effect of threading on each core is unpredictable due to cache and bandwith limitations,
+// but could lead to further improvements.
